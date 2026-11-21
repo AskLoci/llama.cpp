@@ -156,6 +156,17 @@ struct ggml_metal_library {
     // nil in single_library mode (everything resolves to objs[0]).
     NSMutableDictionary<NSString *, NSNumber *> * fn_to_lib;
 
+    // Flash attention is instantiated per KV type, head size and tuning config:
+    // hundreds of kernels, of which a model only ever uses the few that match
+    // its own KV type and head size. Compiling all of them dominates the
+    // library load time, so objs[GGML_METAL_LIB_FA] is compiled without them
+    // and the instantiations of one (type, dk, dv) group are compiled together
+    // the first time one of them is requested.
+    // nil when the FA library is not compiled from source.
+    NSString     * fa_src;  // full FA source, including every instantiation
+    NSDictionary * fa_prep; // preprocessor macros the FA source is compiled with
+    NSMutableDictionary<NSString *, id<MTLLibrary>> * fa_groups; // "<type>_dk<DK>_dv<DV>" -> library
+
     ggml_metal_device_t dev;
     ggml_metal_pipelines_t pipelines; // cache of compiled pipelines
 
@@ -174,6 +185,102 @@ static void ggml_metal_library_build_index(ggml_metal_library_t lib) {
         }
         lib->fn_to_lib = index;
     }
+}
+
+// The flash attention instantiations in kernels/fa.metal are named
+//   kernel_flash_attn_ext[_vec]_<type>_dk<DK>_dv<DV>[_q<Q>_ne<NE>]
+// Returns the "<type>_dk<DK>_dv<DV>" part of such a name, or false for any
+// other kernel (pad, blk, kv_*_f16, vec_reduce, ...).
+static bool ggml_metal_fa_group_of(const char * name, size_t len, const char ** group, size_t * group_len) {
+    static const char   prefix[] = "kernel_flash_attn_ext_";
+    static const size_t n_prefix = sizeof(prefix) - 1;
+
+    if (len <= n_prefix || memcmp(name, prefix, n_prefix) != 0) {
+        return false;
+    }
+
+    const char * beg = name + n_prefix;
+    const char * end = name + len;
+
+    if (end - beg > 4 && memcmp(beg, "vec_", 4) == 0) {
+        beg += 4;
+    }
+
+    for (const char * p = beg + 1; p + 3 < end; ++p) {
+        if (memcmp(p, "_dk", 3) != 0 || p[3] < '0' || p[3] > '9') {
+            continue;
+        }
+
+        p += 3;
+        while (p < end && *p >= '0' && *p <= '9') {
+            ++p;
+        }
+
+        if (end - p < 4 || memcmp(p, "_dv", 3) != 0 || p[3] < '0' || p[3] > '9') {
+            return false;
+        }
+
+        p += 3;
+        while (p < end && *p >= '0' && *p <= '9') {
+            ++p;
+        }
+
+        *group     = beg;
+        *group_len = p - beg;
+
+        return true;
+    }
+
+    return false;
+}
+
+// Returns the FA source without its flash attention instantiations, except the
+// ones that belong to `group` (NULL: none). Each instantiation is a single
+// `template [[host_name("...")]] kernel ...;` line. The caller owns the result;
+// *n_kept is the number of instantiations that were kept.
+static NSString * ggml_metal_fa_source_for_group(NSString * src, const char * group, size_t group_len, int * n_kept) {
+    static const char   attr[] = "[[host_name(\"";
+    static const size_t n_attr = sizeof(attr) - 1;
+
+    NSData * data = [src dataUsingEncoding:NSUTF8StringEncoding];
+
+    const char * beg = (const char *) [data bytes];
+    const char * end = beg + [data length];
+
+    NSMutableData * dst = [NSMutableData dataWithCapacity:[data length]];
+
+    *n_kept = 0;
+
+    for (const char * line = beg; line < end; ) {
+        const char * eol  = memchr(line, '\n', end - line);
+        const char * next = eol ? eol + 1 : end;
+
+        bool keep = true;
+
+        const char * name = strnstr(line, attr, next - line);
+        if (name) {
+            name += n_attr;
+
+            const char * name_end = memchr(name, '"', next - name);
+
+            const char * g     = NULL;
+            size_t       g_len = 0;
+            if (name_end && ggml_metal_fa_group_of(name, name_end - name, &g, &g_len)) {
+                keep = group && g_len == group_len && memcmp(g, group, g_len) == 0;
+                if (keep) {
+                    ++*n_kept;
+                }
+            }
+        }
+
+        if (keep) {
+            [dst appendBytes:line length:next - line];
+        }
+
+        line = next;
+    }
+
+    return [[NSString alloc] initWithData:dst encoding:NSUTF8StringEncoding];
 }
 
 // Parse a `#include "name"` line. Returns the quoted name in *include_name on
@@ -317,6 +424,19 @@ static bool ggml_metal_library_compile_all(
                 err_per_lib[kind] = [error retain];
                 atomic_store(&any_failure, true);
                 return;
+            }
+
+            if (kind == GGML_METAL_LIB_FA) {
+                // keep the full source for ggml_metal_library_get_fa_group() and
+                // compile the library without the flash attention instantiations
+                res->fa_src    = src;
+                res->fa_prep   = [prep retain];
+                res->fa_groups = [[NSMutableDictionary alloc] init];
+
+                @autoreleasepool {
+                    int n_kept = 0;
+                    src = ggml_metal_fa_source_for_group(res->fa_src, NULL, 0, &n_kept);
+                }
             }
 
             id<MTLLibrary> lib = nil;
@@ -628,6 +748,10 @@ void ggml_metal_library_free(ggml_metal_library_t lib) {
         [lib->fn_to_lib release];
     }
 
+    [lib->fa_groups release];
+    [lib->fa_prep release];
+    [lib->fa_src release];
+
     ggml_metal_pipelines_free(lib->pipelines);
 
     [lib->lock release];
@@ -659,6 +783,81 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_meta
     return res;
 }
 
+// Returns the library that holds the flash attention instantiations of the
+// group `base` belongs to, compiling it on first use. Returns nil when `base`
+// is not a flash attention instantiation, when the source has none for its
+// group, or when the group fails to compile. Must be called with lib->lock held.
+static id<MTLLibrary> ggml_metal_library_get_fa_group(ggml_metal_library_t lib, const char * base) {
+    if (!lib->fa_src) {
+        return nil;
+    }
+
+    const char * g     = NULL;
+    size_t       g_len = 0;
+    if (!ggml_metal_fa_group_of(base, strlen(base), &g, &g_len)) {
+        return nil;
+    }
+
+    NSString * group = [[[NSString alloc] initWithBytes:g length:g_len encoding:NSUTF8StringEncoding] autorelease];
+
+    id<MTLLibrary> res = lib->fa_groups[group];
+    if (res) {
+        return res;
+    }
+
+    const int64_t t_start = ggml_time_us();
+
+    int n_kept = 0;
+    NSString * src = ggml_metal_fa_source_for_group(lib->fa_src, g, g_len, &n_kept);
+    if (n_kept == 0) {
+        [src release];
+
+        return nil;
+    }
+
+    id<MTLDevice> device = ggml_metal_device_get_obj(lib->dev);
+
+    NSError * error = nil;
+
+    MTLCompileOptions * options = [MTLCompileOptions new];
+    options.preprocessorMacros = lib->fa_prep;
+    ggml_metal_compile_options_set_lang(options, ggml_metal_device_get_props(lib->dev)->has_tensor);
+
+    res = [device newLibraryWithSource:src options:options error:&error];
+
+    [options release];
+    [src release];
+
+    if (!res) {
+        GGML_LOG_ERROR("%s: failed to build the '%s' flash attention kernels: %s\n", __func__,
+                       [group UTF8String], [[error description] UTF8String]);
+
+        return nil;
+    }
+
+    GGML_LOG_INFO("%s: compiled the '%s' flash attention kernels in %.3f sec\n", __func__,
+                  [group UTF8String], (ggml_time_us() - t_start) / 1e6);
+
+    lib->fa_groups[group] = res;
+    [res release];
+
+    return res;
+}
+
+void ggml_metal_library_prepare_flash_attn_ext(ggml_metal_library_t lib, const char * type, int32_t dk, int32_t dv) {
+    char base[256];
+
+    snprintf(base, 256, "kernel_flash_attn_ext_%s_dk%d_dv%d", type, dk, dv);
+
+    [lib->lock lock];
+
+    @autoreleasepool {
+        ggml_metal_library_get_fa_group(lib, base);
+    }
+
+    [lib->lock unlock];
+}
+
 struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_metal_library_t lib, const char * base, const char * name, ggml_metal_cv_t cv) {
     struct ggml_metal_pipeline_with_params res = {
         /*.pipeline =*/ nil,
@@ -688,20 +887,19 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 
         // route to the library that actually defines this kernel; fn_to_lib is
         // built from -[MTLLibrary functionNames] so it's always in sync
-        int lib_idx = 0;
+        id<MTLLibrary> mtl_lib = lib->objs[0];
         if (!lib->single_library) {
             NSNumber * idx = lib->fn_to_lib[base_func];
-            if (!idx) {
+
+            mtl_lib = idx ? lib->objs[[idx intValue]] : ggml_metal_library_get_fa_group(lib, base);
+            if (!mtl_lib) {
                 [lib->lock unlock];
 
                 GGML_LOG_ERROR("%s: kernel not found in any metal library: base = '%s', name = '%s'\n", __func__, base, name);
 
                 return res;
             }
-            lib_idx = [idx intValue];
         }
-
-        id<MTLLibrary> mtl_lib = lib->objs[lib_idx];
 
         id<MTLFunction> mtl_function;
         if (!cv) {

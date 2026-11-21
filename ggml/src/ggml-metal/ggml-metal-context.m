@@ -621,6 +621,30 @@ void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
         ggml_graph_optimize(gf);
     }
 
+    // The scheduler runs this when a context reserves its graphs, so the
+    // flash attention kernels of a model are compiled while it loads instead
+    // of on its first decode. The layers of a model share one kernel group,
+    // so only a change of KV type or head size is passed on.
+    const struct ggml_tensor * prev = NULL;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        const struct ggml_tensor * node = ggml_graph_node(gf, i);
+        if (node->op != GGML_OP_FLASH_ATTN_EXT) {
+            continue;
+        }
+
+        if (prev &&
+            prev->src[0]->ne[1] == node->src[0]->ne[1] &&
+            prev->src[1]->type  == node->src[1]->type  &&
+            prev->src[1]->ne[0] == node->src[1]->ne[0] &&
+            prev->src[2]->ne[0] == node->src[2]->ne[0]) {
+            continue;
+        }
+
+        ggml_metal_op_flash_attn_ext_prepare(ctx->lib, node);
+
+        prev = node;
+    }
+
     //printf("%s: graph optimize took %.3f ms\n", __func__, (ggml_time_us() - t_start) / 1000.0);
 }
 

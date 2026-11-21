@@ -233,6 +233,9 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
         int32_t dv,
         int32_t nwg);
 
+// compile the flash attention kernels for the given KV type and head sizes, if they are not compiled yet
+void ggml_metal_library_prepare_flash_attn_ext(ggml_metal_library_t lib, const char * type, int32_t dk, int32_t dv);
+
 // MTLResidencySet wrapper
 
 typedef void * ggml_metal_rset_t;
